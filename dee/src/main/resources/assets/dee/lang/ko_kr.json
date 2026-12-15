@@ -267,6 +267,8 @@
   "dee.library.saved": "'%s' 저장했습니다",
   "dee.library.deleted": "'%s' 삭제했습니다",
   "dee.library.delete_failed": "'%s' 삭제에 실패했습니다",
+  "dee.library.open_folder": "폴더 열기",
+  "dee.library.open_folder_failed": "폴더를 열지 못했습니다",
   "dee.name.title": "템플릿 이름",
   "dee.name.hint": "저장할 이름을 입력하세요",
   "dee.name.save": "저장",

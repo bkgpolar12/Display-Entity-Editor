@@ -267,6 +267,8 @@
   "dee.library.saved": "Saved '%s'",
   "dee.library.deleted": "Deleted '%s'",
   "dee.library.delete_failed": "Could not delete '%s'",
+  "dee.library.open_folder": "Open Folder",
+  "dee.library.open_folder_failed": "Could not open the folder",
   "dee.name.title": "Template name",
   "dee.name.hint": "Enter a name to save as",
   "dee.name.save": "Save",

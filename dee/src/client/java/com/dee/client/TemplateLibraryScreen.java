@@ -1,11 +1,15 @@
 package com.dee.client;
 
+import com.mojang.blaze3d.Blaze3D;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -91,8 +95,11 @@ public class TemplateLibraryScreen extends Screen {
                             .bounds(left + contentW - 62, 0, 62, ROW_H).build()));
         }
 
+        // 아래 줄: [폴더 열기] [완료] 를 가운데 정렬로 나란히 둔다
+        addRenderableWidget(Button.builder(Component.translatable("dee.library.open_folder"), b -> openFolder())
+                .bounds(width / 2 - 104, bottomY, 100, ROW_H).build());
         addRenderableWidget(Button.builder(Component.translatable("dee.button.done"), b -> onClose())
-                .bounds(width / 2 - 50, bottomY, 100, ROW_H).build());
+                .bounds(width / 2 + 4, bottomY, 100, ROW_H).build());
 
         reload();
     }
@@ -156,6 +163,18 @@ public class TemplateLibraryScreen extends Screen {
             reload();
         } else {
             say("dee.chat.template_failed", COLOR_ERR, name);
+        }
+    }
+
+    /** 템플릿(프리셋)이 저장된 config/dee_templates 폴더를 OS 파일 탐색기로 연다. 폴더가 없으면 먼저 만든다. */
+    private void openFolder() {
+        armedDelete = null;
+        Path dir = TemplateStore.dir();
+        try {
+            Files.createDirectories(dir); // 없는 채로 열면 일부 OS 에서 실패한다
+            Blaze3D.openPath(dir);
+        } catch (IOException | RuntimeException e) {
+            say("dee.library.open_folder_failed", COLOR_ERR);
         }
     }
 
