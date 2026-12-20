@@ -43,6 +43,8 @@ import org.joml.Quaterniond;
 import org.joml.Quaternionfc;
 import org.joml.Vector3d;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -230,8 +232,9 @@ public class DisplayEditClient implements ClientModInitializer {
         if (GizmoEditor.isActive()) {
             boolean noScreen = client.gui.screen() == null;
             // 드래그 중에는 바라보는 것을 쓰지 않으므로 계산하지 않는다. (드래그 중에는 캐시도 계속 무효가 된다)
-            Display hovered = noScreen && !GizmoEditor.isDragging() ? pick(client, player) : null;
-            GizmoEditor.tick(client, player, hovered);
+            Pick looked = noScreen && !GizmoEditor.isDragging() ? pickAll(client, player) : Pick.NONE;
+            Display hovered = looked.primary();
+            GizmoEditor.tick(client, player, hovered, looked.stack());
 
             // 에디터 모드 중 G
             //  - 바라보는 디스플레이가 있으면: 그 디스플레이의 편집 UI (선택해 둔 것은 상관없음)
@@ -397,6 +400,21 @@ public class DisplayEditClient implements ClientModInitializer {
      * 그래서 각 text_display / block_display 의 화면상 텍스트 영역을 계산해서, 시선이 그 영역에 가장 가깝게 지나가는 것을 고른다.
      */
     private Display pick(Minecraft client, Player player) {
+        return pickAll(client, player).primary();
+    }
+
+    /** 시선이 닿는 후보를 눈에서 가까운 순으로 쌓은 목록(stack)과, 그중 가장 먼저 고를 것(primary). */
+    record Pick(Display primary, List<Display> stack) {
+        static final Pick NONE = new Pick(null, List.of());
+    }
+
+    private record Candidate(Display entity, double dist) {}
+
+    /**
+     * pick 과 같은 판정을 하되, 시선이 닿는 모든 후보를 거리순으로 함께 돌려준다.
+     * 샌드위치처럼 겹쳐 있어서 앞의 것에 가려진 디스플레이도 이 목록에 들어 있어, 에디터가 한 번 더 클릭해 다음 것을 고를 수 있다.
+     */
+    private Pick pickAll(Minecraft client, Player player) {
         Vec3 eye = player.getEyePosition();
         Vec3 dir = player.getViewVector(1.0f);
 
@@ -410,6 +428,7 @@ public class DisplayEditClient implements ClientModInitializer {
         long now = client.level.getGameTime();
 
         Best target = new Best();
+        List<Candidate> candidates = new ArrayList<>();
         for (Display e : client.level.getEntitiesOfClass(Display.class, area, x -> x instanceof TextDisplay || x instanceof BlockDisplay || x instanceof ItemDisplay)) {
             Visual v = visualOf(client, e, now);
             if (v == null) continue;
@@ -417,6 +436,7 @@ public class DisplayEditClient implements ClientModInitializer {
             if (v.exact()) {
                 double t = rayHit(v, eye, dir);
                 if (t < 0 || t > DeeSettings.reach || t > blockDist + 0.25) continue;
+                candidates.add(new Candidate(e, t));
                 if (t < target.blockDist) {
                     target.block = e;
                     target.blockDist = t;
@@ -431,13 +451,22 @@ public class DisplayEditClient implements ClientModInitializer {
             // 시선 직선에서 영역 중심까지의 어긋남 (세로/가로를 영역 크기로 나눠 비교)
             Vec3 off = rel.subtract(dir.scale(along));
             double score = Math.max(Math.abs(off.y) / v.halfH(), Math.hypot(off.x, off.z) / v.halfW());
-            if (score <= 1.0 && score < target.score) {
-                target.approx = e;
-                target.score = score;
-                target.along = along;
+            if (score <= 1.0) {
+                candidates.add(new Candidate(e, along));
+                if (score < target.score) {
+                    target.approx = e;
+                    target.score = score;
+                    target.along = along;
+                }
             }
         }
-        return target.result();
+        Display primary = target.result();
+        if (primary == null) return Pick.NONE;
+        candidates.sort(Comparator.comparingDouble(Candidate::dist));
+        List<Display> stack = new ArrayList<>(candidates.size());
+        for (Candidate c : candidates) stack.add(c.entity());
+        if (!stack.contains(primary)) stack.add(0, primary);
+        return new Pick(primary, stack);
     }
 
     /**

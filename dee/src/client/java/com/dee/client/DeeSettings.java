@@ -30,6 +30,8 @@ final class DeeSettings {
     static boolean exportRelative = false;
     /** 템플릿을 저장할 때 그룹을 엔티티 태그(<이름>_g<번호>)로도 남긴다. */
     static boolean exportGroupTags = false;
+    /** 텍스트 디스플레이의 텍스트 칸에 쓰는 글자를 translate 값(번역 키)으로 저장한다. */
+    static boolean translateInput = false;
 
     // 기즈모 스냅 단위. 앞은 기본(Ctrl), 뒤는 세밀(Ctrl+Shift)
     static double snapMove = 0.5, snapMoveFine = 0.1;
@@ -91,6 +93,7 @@ final class DeeSettings {
         debug = false;
         exportRelative = false;
         exportGroupTags = false;
+        translateInput = false;
         snapMove = 0.5;
         snapMoveFine = 0.1;
         snapRot = 15.0;
@@ -125,6 +128,7 @@ final class DeeSettings {
         debug = Boolean.parseBoolean(p.getProperty("debug", "false").trim());
         exportRelative = Boolean.parseBoolean(p.getProperty("export_relative", "false").trim());
         exportGroupTags = Boolean.parseBoolean(p.getProperty("export_group_tags", "false").trim());
+        translateInput = Boolean.parseBoolean(p.getProperty("translate_input", "false").trim());
     }
 
     static void save() {
@@ -137,6 +141,7 @@ final class DeeSettings {
         lines.add("debug=" + debug);
         lines.add("export_relative=" + exportRelative);
         lines.add("export_group_tags=" + exportGroupTags);
+        lines.add("translate_input=" + translateInput);
         FileIo.writeLines(file(), lines);
     }
 }

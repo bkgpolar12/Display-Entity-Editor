@@ -150,6 +150,8 @@ final class GizmoEditor {
     /** 사용자가 정한 피벗(월드 좌표). null 이면 선택에서 자동으로 구한다. 에디터를 나가면 지워진다. */
     private static Vec3 customPivot;
     private static Display hoverEntity;
+    /** 시선이 닿는 디스플레이 전체(가까운 순). 겹쳐 있으면 클릭할 때마다 다음 것을 고르는 데 쓴다. */
+    private static List<Display> hoverStack = List.of();
     private static int syncTick;
     /** 마우스를 놓은 직후, 서버 반영이 오기 전에 옛 값을 다시 읽지 않도록 쉬는 틱 수 */
     private static int holdRefresh;
@@ -291,6 +293,34 @@ final class GizmoEditor {
     }
 
     /** Ctrl + 클릭: 이 엔티티(그룹이면 그룹 전체)를 선택에 넣거나 뺀다. */
+    /**
+     * 클릭으로 하나를 고른다. 시선에 디스플레이가 겹쳐 있고(샌드위치처럼 쌓인 경우) 그중 하나가 이미 선택돼 있으면,
+     * 같은 곳을 다시 클릭할 때마다 그 뒤의 다음 디스플레이로 넘어간다. (끝까지 가면 맨 앞으로 돌아온다)
+     * 그룹은 통째로 선택되므로 이미 선택된 것(같은 그룹)은 건너뛴다.
+     */
+    private static void selectOrCycle(Display hovered, List<Display> stack) {
+        if (stack.size() > 1) {
+            int at = -1;
+            for (int i = 0; i < stack.size(); i++) {
+                if (selIds.contains(stack.get(i).getUUID())) {
+                    at = i;
+                    break;
+                }
+            }
+            if (at >= 0) {
+                for (int k = 1; k < stack.size(); k++) {
+                    Display next = stack.get((at + k) % stack.size());
+                    if (!selIds.contains(next.getUUID())) {
+                        selectOnly(next);
+                        return;
+                    }
+                }
+                return; // 후보가 전부 이미 선택돼 있다
+            }
+        }
+        selectOnly(hovered);
+    }
+
     private static void toggle(Display target) {
         UUID id = target.getUUID();
         Set<UUID> unit = unitOf(id);
@@ -579,7 +609,7 @@ final class GizmoEditor {
     // 틱: 입력 처리 (DisplayEditClient 의 START_CLIENT_TICK 에서 호출)
     // ------------------------------------------------------------------
 
-    static void tick(Minecraft client, Player player, Display hovered) {
+    static void tick(Minecraft client, Player player, Display hovered, List<Display> stack) {
         if (!active) return;
 
         // ESC: 바닐라가 일시정지 메뉴를 먼저 열어 버리므로, 그걸 감지해서 에디터 모드를 끝낸다
@@ -596,6 +626,7 @@ final class GizmoEditor {
         // UI / 인벤토리 등이 열려 있으면 입력은 그쪽 것. 닫히면 자동으로 에디터 모드로 돌아온다
         if (client.gui.screen() != null) {
             hoverEntity = null;
+            hoverStack = List.of();
             EditorShortcuts.releaseMovement();
             EditorShortcuts.sync(client);
             syncTyped(client);
@@ -631,6 +662,7 @@ final class GizmoEditor {
         boolean attackHeld = client.options.keyAttack.isDown();
 
         hoverEntity = hovered;
+        hoverStack = hovered == null ? List.of() : stack;
 
         // 편집 단축키 (Ctrl+Z/Y/X/C/V/D/A/G, Delete). 드래그 중에는 처리하지 않고 눌림 상태만 맞춘다
         if (drag == null) EditorShortcuts.poll(client);
@@ -644,7 +676,7 @@ final class GizmoEditor {
             // 선택된 엔티티가 없거나 아직 클라이언트에 나타나지 않음. 바라보는 디스플레이는 고르거나 열 수 있다
             if (hovered != null && attackPressed) {
                 if (ctrl) toggle(hovered);
-                else selectOnly(hovered);
+                else selectOrCycle(hovered, stack);
             } else if (hovered != null && usePressed) {
                 openFor(client, hovered);
             }
@@ -687,12 +719,16 @@ final class GizmoEditor {
             return;
         }
         if (attackPressed && attackHeld) {
-            if (ctrl && hovered != null) {
-                toggle(hovered);                  // Ctrl + 클릭: 선택에 추가/제거
-            } else if (hoverPart != null) {
+            // 핸들이 우선이다. Ctrl 을 미리 눌러 둔 채로 잡아도 드래그가 시작되어 스냅이 바로 적용된다.
+            // 예외: Ctrl + 아직 선택 안 된 디스플레이 위의 가운데 핸들은 예전처럼 선택에 추가한다.
+            boolean addToSelection = ctrl && hoverPart == Part.CENTER && hovered != null
+                    && !selIds.contains(hovered.getUUID());
+            if (hoverPart != null && !addToSelection) {
                 beginDrag(client, v);
+            } else if (ctrl && hovered != null) {
+                toggle(hovered);                  // Ctrl + 클릭: 선택에 추가/제거
             } else if (hovered != null) {
-                selectOnly(hovered);              // 같은 선택이면 아무 일도 없다
+                selectOrCycle(hovered, stack);    // 겹쳐 있고 이미 고른 것이면 다음 것으로
             }
         } else if (usePressed) {
             // 우클릭 -> 편집 UI. (G 키와 같은 용도)
@@ -929,11 +965,36 @@ final class GizmoEditor {
     // 핸들 선택
     // ------------------------------------------------------------------
 
+    /** 축마다 마지막으로 쓴 팔 방향. 시선과 거의 수직일 때 방향이 깜빡이며 뒤집히지 않게 이전 값을 유지하는 데 쓴다. */
+    private static final double[] lastArmSign = {1.0, 1.0, 1.0};
+
+    /**
+     * 이동/크기 모드에서 축마다 팔(핸들)을 뻗는 방향(+1 / -1).
+     * 팔은 항상 보는 사람 쪽으로 뻗는다. 축의 +방향이 시선 반대쪽(엔티티 뒤쪽)을 향하면 반대로 뒤집어서,
+     * 핸들이 엔티티 뒤로 숨거나 바닥 속으로 파묻히지 않게 한다. (드래그 중에는 잡을 때의 방향을 유지한다)
+     * 회전 모드의 고리는 영향이 없다.
+     */
+    private static double[] armSigns(GizmoView v, Vec3 o) {
+        if (drag != null) return drag.armSign;
+        double[] out = {1.0, 1.0, 1.0};
+        if (pose == null || mode == Mode.ROTATE) return out;
+        Vec3 toEye = v.eye().subtract(o);
+        double d = Math.max(1e-6, toEye.length());
+        for (int i = 0; i < 3; i++) {
+            double c = axisWorld(mode, i, pose).dot(toEye) / d;
+            if (c > 0.08) lastArmSign[i] = 1.0;
+            else if (c < -0.08) lastArmSign[i] = -1.0;
+            out[i] = lastArmSign[i];
+        }
+        return out;
+    }
+
     private static Part pickPart(GizmoView v) {
         if (pose == null) return null;
         Vec3 o = pivot(pose);
         double dist = Math.max(0.5, v.eye().distanceTo(o));
         double len = dist * ARM;
+        double[] sign = armSigns(v, o);
 
         double best = Double.MAX_VALUE;
         Part bestPart = null;
@@ -958,10 +1019,11 @@ final class GizmoEditor {
                     bestPart = Part.values()[i];
                 }
             } else {
-                double t = lineParam(v, o, a);
+                Vec3 arm = a.scale(sign[i]); // 보는 사람 쪽으로 뻗은 팔
+                double t = lineParam(v, o, arm);
                 if (Double.isNaN(t)) t = 0; // 평행이면 시작점 기준
                 t = Mth.clamp(t, len * 0.15, len);
-                double d = rayPointDistance(v, o.add(a.scale(t)));
+                double d = rayPointDistance(v, o.add(arm.scale(t)));
                 if (d < dist * 0.025 && d / dist < best) {
                     best = d / dist;
                     bestPart = Part.values()[i];
@@ -989,6 +1051,8 @@ final class GizmoEditor {
         double total;
         float pitch0;
         double arm;
+        /** 잡을 때의 팔 방향(축마다 +1 / -1). 드래그 중에는 시점이 바뀌어도 뒤집지 않는다. */
+        double[] armSign = {1.0, 1.0, 1.0};
         String readout = "";
         /** 키보드로 입력 중인 수치. 비어 있지 않으면(typing) 마우스 대신 이 값을 쓴다. */
         final StringBuilder[] typed = {new StringBuilder(), new StringBuilder(), new StringBuilder()};
@@ -1009,6 +1073,7 @@ final class GizmoEditor {
         d.start = pose.copy();
         d.pivot = pivot(pose);
         d.arm = Math.max(0.5, v.eye().distanceTo(d.pivot)) * ARM;
+        d.armSign = armSigns(v, d.pivot); // drag 는 아직 null 이라 지금 시점으로 계산된다
         if (part != Part.CENTER) {
             int i = part.ordinal();
             d.axis = axisWorld(mode, i, pose);
@@ -1502,6 +1567,12 @@ final class GizmoEditor {
             g.centeredText(client.font, Component.translatable("dee.gizmo.hover", keyName("key.attack"), keyName("key.dee.open_editor"), keyName("key.use")), v.w() / 2, v.h() / 2 + 14, 0xFFFFE066);
         }
 
+        // 시선에 디스플레이가 겹쳐 있으면 클릭할 때마다 다음 것으로 넘어간다는 안내
+        if (drag == null && hoverPart == null && hoverStack.size() > 1) {
+            g.centeredText(client.font, Component.translatable("dee.gizmo.stack", hoverStack.size(), keyName("key.attack")),
+                    v.w() / 2, v.h() / 2 + 42, 0xFFB0B0B0);
+        }
+
         // 이름을 붙여 둔 디스플레이(CustomName)면 이름을 보여 준다
         if (drag == null && hoverEntity != null && hoverEntity.hasCustomName()) {
             g.centeredText(client.font, Component.translatable("dee.gizmo.part_name", hoverEntity.getCustomName()),
@@ -1622,9 +1693,10 @@ final class GizmoEditor {
                 }
             }
         } else {
+            double[] sign = armSigns(v, o);
             for (int i = 0; i < 3; i++) {
                 Vec3 a = axisWorld(mode, i, pose);
-                Vec3 tip = o.add(a.scale(len));
+                Vec3 tip = o.add(a.scale(len * sign[i]));
                 int color = hot == Part.values()[i] ? COLOR_HOT : AXIS_COLOR[i];
                 worldLine(g, v, o, tip, color, 2);
                 double[] s = v.project(tip);

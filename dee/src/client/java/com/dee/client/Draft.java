@@ -448,6 +448,7 @@ public final class Draft {
         this.advancedText = advancedText;
     }
 
+
     public String uuid() {
         return uuid;
     }
@@ -567,7 +568,9 @@ public final class Draft {
                 // block_state 는 merge 하면 예전 Properties 가 남아서(컴파운드끼리 합쳐짐) 새 블록에 없는 속성 때문에
                 // 통째로 무시된다. item 도 예전 components(profile 등)가 남아 버린다.
                 // 그래서 아래에서 data modify ... set 으로 통째로 교체한다.
-                if (key.equals("block_state") || key.equals("item")) {
+                // text 도 마찬가지다: {text:"a"} 위에 {translate:"k"} 를 merge 하면 {text:"a",translate:"k"} 가 되어
+                // 게임이 text 를 우선해 값이 안 바뀐 것처럼(또는 평문으로 바뀐 것처럼) 보인다. 색/볼드 같은 옛 서식도 남는다.
+                if (key.equals("block_state") || key.equals("item") || key.equals("text")) {
                     replaced.put(key, now);
                     continue;
                 }

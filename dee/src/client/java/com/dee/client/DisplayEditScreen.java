@@ -178,7 +178,7 @@ public class DisplayEditScreen extends Screen {
         int widestLabel = switch (draft.type()) {
             case BLOCK -> widest("dee.label.block", "dee.label.block_properties", "dee.label.glow");
             case ITEM -> widest("dee.label.item", "dee.label.item_profile", "dee.label.glow");
-            default -> widest("dee.label.text", "dee.label.text_nbt", "dee.label.line_width",
+            default -> widest("dee.label.text", "dee.label.text_nbt", "dee.label.text_translate", "dee.label.line_width",
                     "dee.label.background", "dee.label.glow");
         };
         labelW = Math.max(40, widestLabel + 6);
@@ -577,7 +577,10 @@ public class DisplayEditScreen extends Screen {
     private int addTextRow(int cy) {
         // 텍스트 [고급]
         boolean advanced = draft.isAdvancedText();
-        addLabel(Component.translatable(advanced ? "dee.label.text_nbt" : "dee.label.text"), left, cy);
+        // 설정의 "translate 값 입력"이 켜져 있으면 라벨이 바뀌고, 쓰는 글자는 번역 키로 저장된다
+        addLabel(Component.translatable(advanced ? "dee.label.text_nbt"
+                : DeeSettings.translateInput ? "dee.label.text_translate" : "dee.label.text"), left, cy);
+        rich = advanced ? null : RichText.fromTag(draft.get("text")).orElse(null);
         textField = addScroll(new EditBox(font, left + labelW, 0,
                 contentW - labelW - GAP - ADV_W, ROW_H, Component.empty()), cy);
         if (advanced) {
@@ -589,13 +592,31 @@ public class DisplayEditScreen extends Screen {
             textField.setResponder(this::onAdvancedTextEdit);
         } else {
             textField.setMaxLength(1024);
-            rich = RichText.fromTag(draft.get("text")).orElse(null);
             if (rich != null) {
+                rich.setPendingTranslate(DeeSettings.translateInput); // 비어 있으면 처음 쓰는 글자부터 번역 키
                 // 서식 모델이 글자마다 색/볼드 등을 들고 있다. 글자를 고치면 모델이 맞춰지고, 블록 지정하면 툴바가 뜬다.
                 textField.setValue(rich.text());
                 RichTextToolbar.attachFormatter(textField, rich);
+                boolean[] reverting = {false};
                 textField.setResponder(s -> {
+                    if (reverting[0]) return;
+                    if (rich.altersLocks(s)) {
+                        // 잠긴 글자(⚿)는 지우거나 새로 붙여넣을 수 없다. 바뀌기 전 글자로 되돌리고 커서는 시도한 자리에 둔다.
+                        String before = rich.text();
+                        int at = 0;
+                        while (at < before.length() && at < s.length() && before.charAt(at) == s.charAt(at)) at++;
+                        reverting[0] = true;
+                        try {
+                            textField.setValue(before);
+                            textField.setCursorPosition(Math.min(at, before.length()));
+                        } finally {
+                            reverting[0] = false;
+                        }
+                        return;
+                    }
                     textField.setTextColor(COLOR_OK);
+                    // "translate 값 입력" 설정: 글을 고치는 순간 이미 적어 둔 글도 통째로 번역 키가 된다 (열기만 해서는 바뀌지 않는다)
+                    if (DeeSettings.translateInput && !rich.translateMode()) rich.setTranslateMode(true);
                     rich.onTextChanged(s);
                     draft.set("text", rich.toTag());
                     refreshLockTooltip();
