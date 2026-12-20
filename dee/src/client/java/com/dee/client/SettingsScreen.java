@@ -1,15 +1,22 @@
 package com.dee.client;
 
+import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -18,14 +25,23 @@ import java.util.function.Consumer;
  * 숫자 칸은 올바른 값을 적는 즉시 적용되고(잘못된 값은 빨갛게 보인다), 화면을 닫을 때 파일에 저장한다.
  * 범위를 벗어나면 가까운 값으로 맞춘다.
  *
- * 구성: [일반] 선택 거리·명령 수 → [기즈모 스냅] 이동/회전/크기 × (Ctrl / Ctrl+Shift) 표 → [옵션] 켜고 끄는 항목 → [관리] → 하단 버튼.
+ * 구성: [일반] 선택 거리·명령 수 → [기즈모 스냅] 이동/회전/크기 × (Ctrl / Ctrl+Shift) 표 → [옵션] 켜고 끄는 항목 → [관리].
+ * 제목과 하단 버튼([기본값]/[완료])은 고정이고, 가운데 내용은 화면(GUI 배율)에 안 들어가면 스크롤된다.
+ * 위젯 크기는 GUI 배율과 상관없이 일정하고, 가로가 좁으면 숫자 칸과 글자가 줄어든다.
  */
 public class SettingsScreen extends Screen {
     private static final int PANEL_MAX_W = 330;
-    private static final int PAD = 12;
-    private static final int BOX_W = 58;
-    private static final int COL_GAP = 6;
+    private static final int ROW_H = 20;
+    private static final int PITCH = 22;
+    private static final int HEAD_H = 18;
     private static final int SECTION_GAP = 6;
+    private static final int PAD_X = 10;
+    private static final int PAD_Y = 6;
+    private static final int COL_GAP = 6;
+    private static final int TITLE_H = 16;
+    private static final int FOOT_H = 20;
+    private static final int SCROLL_RESERVE = 10;
+    private static final int SCROLL_STEP = 20;
     /** 이 일수 동안 에디터에서 보지 못한 그룹을 정리 대상으로 본다. */
     private static final int GROUP_STALE_DAYS = 90;
 
@@ -41,14 +57,20 @@ public class SettingsScreen extends Screen {
     private record Toggle(String id, Button button, BooleanSupplier get) {}
     private final List<Toggle> toggles = new ArrayList<>();
 
-    /** 그려야 하는 글자(섹션 제목, 칸 이름 등). init 에서 위치까지 정해 둔다. */
-    private record Text(Component text, int x, int y, int color, boolean centered) {}
-    private final List<Text> texts = new ArrayList<>();
-    /** 섹션 구분선: {x1, y, x2} */
-    private final List<int[]> lines = new ArrayList<>();
+    // ---- 스크롤 박스 안의 내용 (contentY 는 박스 내용 맨 위 기준) ----
+    private record Entry(AbstractWidget widget, int contentY) {}
+    private final List<Entry> entries = new ArrayList<>();
+    private final Set<Object> scrollWidgets = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** 글자. maxW 보다 길면 …으로 줄인다. */
+    private record Label(Component text, int x, int contentY, int color, boolean centered, int maxW) {}
+    private final List<Label> labels = new ArrayList<>();
+    /** 섹션 구분선 */
+    private record Rule(int x1, int x2, int contentY) {}
+    private final List<Rule> rules = new ArrayList<>();
 
-    private int panelX, panelY, panelW, panelH;
-    private int unit;
+    private double scroll;
+    private boolean draggingBar;
+    private int boxL, boxR, boxTop, boxBottom, contentH, titleY;
 
     /** 닫으면 돌아갈 화면. 일시정지 메뉴에서 열었으면 그 메뉴로 돌아간다. 없으면 게임 화면. */
     private final Screen parent;
@@ -76,94 +98,110 @@ public class SettingsScreen extends Screen {
     protected void init() {
         rows.clear();
         toggles.clear();
-        texts.clear();
-        lines.clear();
+        entries.clear();
+        scrollWidgets.clear();
+        labels.clear();
+        rules.clear();
+        draggingBar = false;
 
-        // ---- 세로 배치 계산: 줄 높이(unit)를 화면 높이에 맞춘다 ----
-        // 제목 1.6 + 섹션 제목 4개(각 1.0) + 표 머리 0.9 + 숫자 줄 5 + 토글 4 + 관리 1 + 하단 1.3 + 섹션 사이 틈
-        double weight = 1.6 + 4 * 1.0 + 0.9 + 5 + 4 + 1 + 1.3;
-        unit = (int) Math.max(15, Math.min(22, (height - 12 - 3 * SECTION_GAP) / weight));
-        int h = Math.min(20, unit - 2); // 위젯 높이
-
-        panelW = Math.min(width - 16, PANEL_MAX_W);
-        panelX = (width - panelW) / 2;
-        int cx = panelX + PAD;
-        int cw = panelW - PAD * 2;
+        // ---- 가로: 좁은 화면에서는 판과 숫자 칸이 줄어든다 ----
+        int panelW = Math.min(width - 8, PANEL_MAX_W);
+        boxL = (width - panelW) / 2;
+        boxR = boxL + panelW;
+        int cx = boxL + PAD_X;
+        int cw = panelW - PAD_X - SCROLL_RESERVE;
         int right = cx + cw;
-        int boxRight = right - BOX_W;               // 오른쪽(기본) 칸의 왼쪽 끝
-        int boxLeft = boxRight - COL_GAP - BOX_W;   // 왼쪽 칸의 왼쪽 끝
+        int boxW = Math.max(36, Math.min(58, cw / 6));
+        int boxRight = right - boxW;               // 오른쪽(기본) 칸의 왼쪽 끝
+        int boxLeft = boxRight - COL_GAP - boxW;   // 왼쪽 칸의 왼쪽 끝
+        int labelMaxW = boxLeft - cx - 6;          // 표 줄의 이름이 쓸 수 있는 폭
+        int labelMaxWide = boxRight - cx - 6;      // 칸이 하나인 줄
 
-        int y = Math.max(4, (height - (int) (weight * unit) - 3 * SECTION_GAP) / 2);
-        panelY = y - 6;
+        // ---- 내용 (contentY 는 0 부터) ----
+        int cy = 0;
 
-        // 제목
-        texts.add(new Text(title, width / 2, y + 2, 0xFFFFFFFF, true));
-        y += (int) (unit * 1.6);
+        // 일반
+        cy = section(cx, right, cy, "dee.settings.section.general");
+        cy = numberRow(cx, boxRight, boxW, cy, "reach", "dee.settings.reach", labelMaxWide);
+        cy = numberRow(cx, boxRight, boxW, cy, "outbox_per_tick", "dee.settings.outbox_per_tick", labelMaxWide);
+        cy += SECTION_GAP;
 
-        // ---- 일반 ----
-        y = section(cx, right, y, "dee.settings.section.general");
-        y = numberRow(cx, boxRight, y, h, "reach", "dee.settings.reach");
-        y = numberRow(cx, boxRight, y, h, "outbox_per_tick", "dee.settings.outbox_per_tick");
-        y += SECTION_GAP;
+        // 기즈모 스냅: 이동/회전/크기 × (Ctrl, Ctrl+Shift)
+        cy = section(cx, right, cy, "dee.settings.section.snap");
+        labels.add(new Label(Component.translatable("dee.settings.col.normal"), boxLeft + boxW / 2, cy, COLOR_SUB, true, boxW + COL_GAP));
+        labels.add(new Label(Component.translatable("dee.settings.col.fine"), boxRight + boxW / 2, cy, COLOR_SUB, true, boxW + COL_GAP));
+        cy += 12;
+        cy = snapRow(cx, boxLeft, boxRight, boxW, cy, "dee.settings.snap_row.move", "snap_move", "snap_move_fine", labelMaxW);
+        cy = snapRow(cx, boxLeft, boxRight, boxW, cy, "dee.settings.snap_row.rot", "snap_rot", "snap_rot_fine", labelMaxW);
+        cy = snapRow(cx, boxLeft, boxRight, boxW, cy, "dee.settings.snap_row.scale", "snap_scale", "snap_scale_fine", labelMaxW);
+        cy += SECTION_GAP;
 
-        // ---- 기즈모 스냅: 이동/회전/크기 × (Ctrl, Ctrl+Shift) ----
-        y = section(cx, right, y, "dee.settings.section.snap");
-        texts.add(new Text(Component.translatable("dee.settings.col.normal"), boxLeft + BOX_W / 2, y + 1, COLOR_SUB, true));
-        texts.add(new Text(Component.translatable("dee.settings.col.fine"), boxRight + BOX_W / 2, y + 1, COLOR_SUB, true));
-        y += (int) (unit * 0.9);
-        y = snapRow(cx, boxLeft, boxRight, y, h, "dee.settings.snap_row.move", "snap_move", "snap_move_fine");
-        y = snapRow(cx, boxLeft, boxRight, y, h, "dee.settings.snap_row.rot", "snap_rot", "snap_rot_fine");
-        y = snapRow(cx, boxLeft, boxRight, y, h, "dee.settings.snap_row.scale", "snap_scale", "snap_scale_fine");
-        y += SECTION_GAP;
+        // 옵션
+        cy = section(cx, right, cy, "dee.settings.section.options");
+        cy = addToggle(cx, cw, cy, "translate_input", () -> DeeSettings.translateInput, v -> DeeSettings.translateInput = v);
+        cy = addToggle(cx, cw, cy, "export_relative", () -> DeeSettings.exportRelative, v -> DeeSettings.exportRelative = v);
+        cy = addToggle(cx, cw, cy, "export_group_tags", () -> DeeSettings.exportGroupTags, v -> DeeSettings.exportGroupTags = v);
+        cy = addToggle(cx, cw, cy, "debug", () -> DeeSettings.debug, v -> DeeSettings.debug = v);
+        cy += SECTION_GAP;
 
-        // ---- 옵션 ----
-        y = section(cx, right, y, "dee.settings.section.options");
-        y = addToggle(cx, cw, y, h, "translate_input", () -> DeeSettings.translateInput, v -> DeeSettings.translateInput = v);
-        y = addToggle(cx, cw, y, h, "export_relative", () -> DeeSettings.exportRelative, v -> DeeSettings.exportRelative = v);
-        y = addToggle(cx, cw, y, h, "export_group_tags", () -> DeeSettings.exportGroupTags, v -> DeeSettings.exportGroupTags = v);
-        y = addToggle(cx, cw, y, h, "debug", () -> DeeSettings.debug, v -> DeeSettings.debug = v);
-        y += SECTION_GAP;
-
-        // ---- 관리 ----
-        y = section(cx, right, y, "dee.settings.section.manage");
-        addRenderableWidget(Button.builder(Component.translatable("dee.settings.cleanup_groups"), b -> {
+        // 관리
+        cy = section(cx, right, cy, "dee.settings.section.manage");
+        addScroll(Button.builder(Component.translatable("dee.settings.cleanup_groups"), b -> {
                     int removed = DisplayGroups.cleanup(GROUP_STALE_DAYS);
                     b.setMessage(Component.translatable("dee.settings.cleanup_groups.done", removed));
                 })
-                .bounds(cx, y, cw, h)
+                .bounds(cx, 0, cw, ROW_H)
                 .tooltip(Tooltip.create(Component.translatable("dee.settings.cleanup_groups.tip", GROUP_STALE_DAYS)))
-                .build());
-        y += unit + SECTION_GAP;
+                .build(), cy);
+        cy += PITCH;
+        contentH = cy;
 
-        // ---- 하단: [기본값] 은 작게, [완료] 는 크게 (실수로 기본값을 누르기 어렵게) ----
-        int resetW = (cw - COL_GAP) * 2 / 5;
-        int doneW = cw - COL_GAP - resetW;
-        int footH = Math.min(20, unit);
+        // ---- 세로: 내용이 다 들어가면 딱 맞게, 아니면 남는 높이만큼만 보이고 스크롤 ----
+        int maxView = Math.max(48, height - 8 - TITLE_H - 6 - FOOT_H);
+        int viewH = Math.min(contentH + 2 * PAD_Y, maxView);
+        int totalH = TITLE_H + viewH + 6 + FOOT_H;
+        int top0 = Math.max(4, (height - totalH) / 2);
+        titleY = top0 + 3;
+        boxTop = top0 + TITLE_H;
+        boxBottom = boxTop + viewH;
+        int footY = boxBottom + 6;
+
+        // 하단: [기본값] 은 작게, [완료] 는 크게 (실수로 기본값을 누르기 어렵게)
+        int resetW = (panelW - COL_GAP) * 2 / 5;
+        int doneW = panelW - COL_GAP - resetW;
         addRenderableWidget(Button.builder(Component.translatable("dee.settings.reset"), b -> {
                     DeeSettings.resetToDefaults();
                     for (Row r : rows) r.box().setValue(format(field(r.id())));
                     for (Toggle t : toggles) t.button().setMessage(toggleLabel(t.id(), t.get().getAsBoolean()));
                 })
-                .bounds(cx, y, resetW, footH)
+                .bounds(boxL, footY, resetW, FOOT_H)
                 .tooltip(Tooltip.create(Component.translatable("dee.settings.reset.tip")))
                 .build());
         addRenderableWidget(Button.builder(Component.translatable("dee.button.done"), b -> onClose())
-                .bounds(cx + resetW + COL_GAP, y, doneW, footH).build());
-        y += footH;
+                .bounds(boxL + resetW + COL_GAP, footY, doneW, FOOT_H).build());
 
-        panelH = y + 8 - panelY;
+        scroll = Math.max(0, Math.min(maxScroll(), scroll));
+        relayout();
     }
 
-    /** 섹션 제목과 구분선을 예약하고 다음 줄의 y 를 돌려준다. */
-    private int section(int x1, int x2, int y, String key) {
-        texts.add(new Text(Component.translatable(key), x1, y + 1, COLOR_HEADER, false));
-        lines.add(new int[]{x1, y + unit - 5, x2});
-        return y + unit;
+    /** 스크롤 박스에 위젯을 넣는다. 실제 y 는 relayout() 이 정한다. (화면에는 직접 그리고, 클릭은 children 으로 받는다) */
+    private <T extends AbstractWidget> T addScroll(T widget, int contentY) {
+        entries.add(new Entry(widget, contentY));
+        scrollWidgets.add(widget);
+        return addWidget(widget);
     }
 
-    private EditBox addBox(int x, int y, int h, String id) {
+    /** 섹션 제목과 구분선을 예약하고 다음 줄의 contentY 를 돌려준다. */
+    private int section(int x1, int x2, int cy, String key) {
+        labels.add(new Label(Component.translatable(key), x1, cy + 3, COLOR_HEADER, false, Integer.MAX_VALUE));
+        rules.add(new Rule(x1, x2, cy + HEAD_H - 4));
+        return cy + HEAD_H;
+    }
+
+    private EditBox addBox(int x, int cy, int boxW, String id) {
         DeeSettings.Field f = field(id);
-        EditBox box = addRenderableWidget(new EditBox(font, x, y, BOX_W, h, Component.empty()));
+        EditBox box = new EditBox(font, x, 0, boxW, ROW_H, Component.empty());
+        addScroll(box, cy);
         box.setMaxLength(8);
         box.setValue(format(f));
         box.setTooltip(Tooltip.create(Component.translatable("dee.settings." + id)
@@ -183,29 +221,30 @@ public class SettingsScreen extends Screen {
         return box;
     }
 
-    private int numberRow(int cx, int boxX, int y, int h, String id, String labelKey) {
-        addBox(boxX, y, h, id);
-        texts.add(new Text(Component.translatable(labelKey), cx, y + (h - font.lineHeight) / 2 + 1, COLOR_LABEL, false));
-        return y + unit;
+    private int numberRow(int cx, int boxX, int boxW, int cy, String id, String labelKey, int labelMaxW) {
+        addBox(boxX, cy, boxW, id);
+        labels.add(new Label(Component.translatable(labelKey), cx, cy + (ROW_H - font.lineHeight) / 2 + 1, COLOR_LABEL, false, labelMaxW));
+        return cy + PITCH;
     }
 
-    private int snapRow(int cx, int normalX, int fineX, int y, int h, String labelKey, String normalId, String fineId) {
-        addBox(normalX, y, h, normalId);
-        addBox(fineX, y, h, fineId);
-        texts.add(new Text(Component.translatable(labelKey), cx, y + (h - font.lineHeight) / 2 + 1, COLOR_LABEL, false));
-        return y + unit;
+    private int snapRow(int cx, int normalX, int fineX, int boxW, int cy, String labelKey,
+                        String normalId, String fineId, int labelMaxW) {
+        addBox(normalX, cy, boxW, normalId);
+        addBox(fineX, cy, boxW, fineId);
+        labels.add(new Label(Component.translatable(labelKey), cx, cy + (ROW_H - font.lineHeight) / 2 + 1, COLOR_LABEL, false, labelMaxW));
+        return cy + PITCH;
     }
 
-    private int addToggle(int x, int w, int y, int h, String id, BooleanSupplier get, Consumer<Boolean> set) {
-        Button button = addRenderableWidget(Button.builder(toggleLabel(id, get.getAsBoolean()), b -> {
+    private int addToggle(int x, int w, int cy, String id, BooleanSupplier get, Consumer<Boolean> set) {
+        Button button = addScroll(Button.builder(toggleLabel(id, get.getAsBoolean()), b -> {
                     set.accept(!get.getAsBoolean());
                     b.setMessage(toggleLabel(id, get.getAsBoolean()));
                 })
-                .bounds(x, y, w, h)
+                .bounds(x, 0, w, ROW_H)
                 .tooltip(Tooltip.create(Component.translatable("dee.settings." + id + ".tip")))
-                .build());
+                .build(), cy);
         toggles.add(new Toggle(id, button, get));
-        return y + unit;
+        return cy + PITCH;
     }
 
     /** "이름: 켜짐/꺼짐" — 켜진 상태는 초록색으로 보여 한눈에 구분한다. */
@@ -214,6 +253,104 @@ public class SettingsScreen extends Screen {
                 .withStyle(style -> style.withColor(on ? COLOR_ON : COLOR_SUB));
         return Component.translatable("dee.option.entry", Component.translatable("dee.settings." + id), state);
     }
+
+    // ------------------------------------------------------------------
+    // 스크롤
+    // ------------------------------------------------------------------
+
+    private int maxScroll() {
+        return Math.max(0, contentH + 2 * PAD_Y - (boxBottom - boxTop));
+    }
+
+    private int originY() {
+        return boxTop + PAD_Y - (int) Math.round(scroll);
+    }
+
+    /** 스크롤 위치에 맞춰 위젯 y 를 옮기고, 박스 밖으로 완전히 나간 위젯은 숨긴다(클릭도 막힘). */
+    private void relayout() {
+        int origin = originY();
+        for (Entry e : entries) {
+            AbstractWidget w = e.widget();
+            int y = origin + e.contentY();
+            w.setY(y);
+            boolean visible = y + w.getHeight() > boxTop && y < boxBottom;
+            w.visible = visible;
+            w.active = visible;
+        }
+    }
+
+    private void scrollTo(double value) {
+        scroll = Math.max(0, Math.min(maxScroll(), value));
+        relayout();
+    }
+
+    private boolean inBox(double x, double y) {
+        return x >= boxL && x < boxR && y >= boxTop && y < boxBottom;
+    }
+
+    private int thumbHeight() {
+        int boxH = boxBottom - boxTop;
+        return Math.max(16, boxH * boxH / (contentH + 2 * PAD_Y));
+    }
+
+    private void dragBarTo(double mouseY) {
+        int boxH = boxBottom - boxTop;
+        int thumbH = thumbHeight();
+        double ratio = (mouseY - boxTop - thumbH / 2.0) / Math.max(1, boxH - thumbH);
+        scrollTo(ratio * maxScroll());
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (inBox(mouseX, mouseY) && maxScroll() > 0) {
+            scrollTo(scroll - verticalAmount * SCROLL_STEP);
+            return true;
+        }
+        return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);
+    }
+
+    @Override
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        double mouseX = event.x();
+        double mouseY = event.y();
+        boolean left = event.button() == InputConstants.MOUSE_BUTTON_LEFT;
+        // 스크롤바 잡기
+        if (left && maxScroll() > 0 && inBox(mouseX, mouseY) && mouseX >= boxR - SCROLL_RESERVE + 1) {
+            draggingBar = true;
+            dragBarTo(mouseY);
+            return true;
+        }
+        // 박스 밖 클릭은 (일부만 보이는) 스크롤 위젯으로 넘기지 않는다
+        if (!inBox(mouseX, mouseY)) {
+            for (GuiEventListener child : children()) {
+                if (!scrollWidgets.contains(child) && child.mouseClicked(event, doubleClick)) {
+                    setFocused(child);
+                    if (left) setDragging(true);
+                    return true;
+                }
+            }
+            setFocused(null);
+            return false;
+        }
+        return super.mouseClicked(event, doubleClick);
+    }
+
+    @Override
+    public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
+        if (draggingBar) {
+            dragBarTo(event.y());
+            return true;
+        }
+        return super.mouseDragged(event, dragX, dragY);
+    }
+
+    @Override
+    public boolean mouseReleased(MouseButtonEvent event) {
+        draggingBar = false;
+        return super.mouseReleased(event);
+    }
+
+    // ------------------------------------------------------------------
 
     @Override
     public void onClose() {
@@ -235,16 +372,58 @@ public class SettingsScreen extends Screen {
         return parent != null && parent.isPauseScreen();
     }
 
+    /** maxW 보다 길면 …으로 줄인 글자. */
+    private String fit(Component text, int maxW) {
+        String s = text.getString();
+        if (maxW == Integer.MAX_VALUE || font.width(s) <= maxW) return s;
+        int ellipsis = font.width("…");
+        return font.plainSubstrByWidth(s, Math.max(0, maxW - ellipsis)) + "…";
+    }
+
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
         // 바탕 판 (위젯보다 먼저 그린다)
-        graphics.fill(panelX - 1, panelY - 1, panelX + panelW + 1, panelY + panelH + 1, 0xFF000000);
-        graphics.fill(panelX, panelY, panelX + panelW, panelY + panelH, 0xC0101010);
+        graphics.fill(boxL - 1, boxTop - 1, boxR + 1, boxBottom + 1, 0xFF000000);
+        graphics.fill(boxL, boxTop, boxR, boxBottom, 0xC0101010);
+        // 고정 위젯(하단 버튼)과 배경
         super.extractRenderState(graphics, mouseX, mouseY, delta);
-        for (int[] l : lines) graphics.fill(l[0], l[1], l[2], l[1] + 1, 0x60FFFFFF);
-        for (Text t : texts) {
-            if (t.centered()) graphics.centeredText(font, t.text(), t.x(), t.y(), t.color());
-            else graphics.text(font, t.text(), t.x(), t.y(), t.color());
+        graphics.centeredText(font, title, width / 2, titleY, 0xFFFFFFFF);
+
+        // 스크롤 박스: 박스 밖에서는 호버 효과가 생기지 않도록 마우스 좌표를 치운다
+        boolean hover = inBox(mouseX, mouseY);
+        int mx = hover ? mouseX : -10000;
+        int my = hover ? mouseY : -10000;
+
+        graphics.enableScissor(boxL, boxTop, boxR, boxBottom);
+        for (Entry e : entries) {
+            if (e.widget().visible) e.widget().extractRenderState(graphics, mx, my, delta);
         }
+        int origin = originY();
+        for (Rule r : rules) {
+            int y = origin + r.contentY();
+            if (y + 1 > boxTop && y < boxBottom) graphics.fill(r.x1(), y, r.x2(), y + 1, 0x60FFFFFF);
+        }
+        for (Label l : labels) {
+            int y = origin + l.contentY();
+            if (y + font.lineHeight <= boxTop || y >= boxBottom) continue;
+            String s = fit(l.text(), l.maxW());
+            if (l.centered()) graphics.centeredText(font, Component.literal(s).withStyle(l.text().getStyle()), l.x(), y, l.color());
+            else graphics.text(font, Component.literal(s).withStyle(l.text().getStyle()), l.x(), y, l.color());
+        }
+        graphics.disableScissor();
+
+        drawScrollbar(graphics);
+    }
+
+    private void drawScrollbar(GuiGraphicsExtractor graphics) {
+        int max = maxScroll();
+        if (max <= 0) return;
+        int boxH = boxBottom - boxTop;
+        int x1 = boxR - 6;
+        int x2 = boxR - 2;
+        int thumbH = thumbHeight();
+        int thumbY = boxTop + (int) Math.round((boxH - thumbH) * (scroll / max));
+        graphics.fill(x1, boxTop + 1, x2, boxBottom - 1, 0x40FFFFFF);
+        graphics.fill(x1, thumbY, x2, thumbY + thumbH, draggingBar ? 0xFFFFFFFF : 0xFFA0A0A0);
     }
 }
